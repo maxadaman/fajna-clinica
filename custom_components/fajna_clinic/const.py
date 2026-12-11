@@ -23,6 +23,13 @@ DEFAULT_VISIT_DURATION = timedelta(hours=1)
 
 UPDATE_INTERVAL = timedelta(minutes=30)
 
+# A deploy or restart on the clinic's side can answer with its login page for a moment, as a
+# dead session does. Before that counts as the session's end — which costs an SMS, or asks the
+# person to sign in — the read is retried this many times, this far apart. Only an answer that
+# stays the login page through them all is taken as a real end of session.
+AUTH_RECHECKS = 2
+AUTH_RECHECK_DELAY = timedelta(seconds=30)
+
 CONF_PHONE = "phone"
 CONF_TOKEN = "token"
 # When the session was obtained (ISO, UTC): its lifetime is logged when it ends.

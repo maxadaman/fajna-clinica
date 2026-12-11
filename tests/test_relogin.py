@@ -15,6 +15,7 @@ from homeassistant.core import HomeAssistant
 
 from custom_components.fajna_clinic.api import AuthExpired, FajnaClient, LoginRejected
 from custom_components.fajna_clinic.const import (
+    AUTH_RECHECKS,
     CONF_PASSWORD,
     CONF_PHONE,
     CONF_TOKEN,
@@ -79,6 +80,8 @@ def site() -> Generator[FakeSite]:
         patch.object(FajnaClient, "start_login", start_login),
         patch.object(FajnaClient, "submit", submit),
         patch("custom_components.fajna_clinic.PLATFORMS", []),
+        # No real wait between the login-page re-checks in the tests.
+        patch("custom_components.fajna_clinic.coordinator.AUTH_RECHECK_DELAY", timedelta(0)),
     ):
         yield fake
 
@@ -96,6 +99,18 @@ def _fetch(*results):
     return patch(
         "custom_components.fajna_clinic.api.FajnaClient.fetch_account",
         AsyncMock(side_effect=list(results)),
+    )
+
+
+# A login-page answer is confirmed by AUTH_RECHECKS further reads before it counts as the
+# session's end: a dead session answers the first read and every re-check the same way.
+DEAD = [AuthExpired("login page")] * (1 + AUTH_RECHECKS)
+
+
+def _always(exc: Exception):
+    return patch(
+        "custom_components.fajna_clinic.api.FajnaClient.fetch_account",
+        AsyncMock(side_effect=exc),
     )
 
 
@@ -119,11 +134,33 @@ async def _submit_sms(hass: HomeAssistant, message: str = SMS) -> None:
     await hass.async_block_till_done(wait_background_tasks=True)
 
 
+async def test_a_passing_login_page_does_not_end_the_session(
+    hass: HomeAssistant, site: FakeSite
+) -> None:
+    """A deploy or restart can flash the login page. Caught by a re-check, it is not the
+    session's end: no SMS, no reauth, and the entry stays loaded."""
+    entry = _entry(hass)
+    data = AccountData(persons={IVAN.name: IVAN})
+    # One login-page answer, then the re-check reads the account: a glitch, not the end.
+    with _fetch(data, AuthExpired("login page"), data):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        await entry.runtime_data.async_refresh()
+        await _settle(hass)
+
+    assert entry.runtime_data.last_update_success is True
+    assert site.answers == []
+    assert not _reauths(hass)
+    assert entry.data[CONF_TOKEN] == "old"
+    assert entry.state is ConfigEntryState.LOADED
+
+
 async def test_a_dead_session_signs_in_again_with_the_sms(
     hass: HomeAssistant, site: FakeSite
 ) -> None:
     entry = _entry(hass)
-    with _fetch(AuthExpired("login page"), AccountData(persons={IVAN.name: IVAN})):
+    with _fetch(*DEAD, AccountData(persons={IVAN.name: IVAN})):
         await hass.config_entries.async_setup(entry.entry_id)
         await _settle(hass)
         # Waiting for the code: not an error for the person yet.
@@ -146,7 +183,7 @@ async def test_a_session_ending_while_loaded_signs_in_again(
 ) -> None:
     entry = _entry(hass)
     data = AccountData(persons={IVAN.name: IVAN})
-    with _fetch(data, AuthExpired("login page"), data):
+    with _fetch(data, *DEAD, data):
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
@@ -166,7 +203,7 @@ async def test_no_sms_in_time_asks_the_person(hass: HomeAssistant, site: FakeSit
     entry = _entry(hass)
     with (
         patch("custom_components.fajna_clinic.relogin.SMS_TIMEOUT", timedelta(milliseconds=1)),
-        _fetch(AuthExpired("login page"), AuthExpired("login page")),
+        _always(AuthExpired("login page")),
     ):
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done(wait_background_tasks=True)
@@ -185,7 +222,7 @@ async def test_no_sms_in_time_asks_the_person(hass: HomeAssistant, site: FakeSit
 async def test_a_refused_password_is_forgotten(hass: HomeAssistant, site: FakeSite) -> None:
     site.refuse = "password"
     entry = _entry(hass)
-    with _fetch(AuthExpired("login page")):
+    with _fetch(*DEAD):
         await hass.config_entries.async_setup(entry.entry_id)
         await _settle(hass)
         await _submit_sms(hass)
@@ -199,7 +236,7 @@ async def test_without_a_password_the_person_is_asked_at_once(
     hass: HomeAssistant, site: FakeSite
 ) -> None:
     entry = _entry(hass, password=None)
-    with _fetch(AuthExpired("login page")):
+    with _fetch(*DEAD):
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 

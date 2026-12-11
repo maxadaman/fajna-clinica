@@ -54,6 +54,10 @@ If no SMS comes in time, or the clinic refuses the code, the re-authentication n
 as before. A refused password is forgotten, so it is not tried again. It does not try more
 than once an hour, and not again after a failure until a sign-in works: each try is an SMS.
 
+A deploy or restart on the clinic's side can answer with the login page for a moment, as a
+dead session does. That moment no longer ends the session: the read is re-checked a couple of
+times first, and only an answer that stays the login page counts as the session's end.
+
 Try the automation once before relying on it: sign in on the clinic's site, and the log
 should say *An SMS code was passed on, but no account is signing in* — the SMS arrived. iOS
 may sort a code from an unknown sender away from your messages; if nothing reaches Home
