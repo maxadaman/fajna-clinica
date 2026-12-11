@@ -129,14 +129,78 @@ def cookie_names(session: aiohttp.ClientSession) -> list[str]:
     return sorted({c.key for c in session.cookie_jar})
 
 
-def jwt_summary(token: str) -> dict:
+def jwt_payload(token: str) -> dict | None:
     try:
         payload_b64 = token.split(".")[1]
         payload_b64 += "=" * (-len(payload_b64) % 4)
         payload = json.loads(base64.urlsafe_b64decode(payload_b64))
-    except Exception as exc:
-        return {"error": f"не JWT: {exc}"}
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def jwt_summary(token: str) -> dict:
+    payload = jwt_payload(token)
+    if payload is None:
+        return {"error": "не JWT"}
     return {"keys": sorted(payload), "exp": payload.get("exp"), "name": payload.get("name")}
+
+
+def describe_jwt(token: str, indent: str = "  ") -> None:
+    """Будова токена без секретів: поля, їхні типи, часові мітки, вкладені токени."""
+    from datetime import datetime
+
+    header = jwt_payload("x." + token.split(".")[0]) if "." in token else None
+    payload = jwt_payload(token)
+    if payload is None:
+        say(f"{indent}не JWT (довжина {len(token)})")
+        return
+    say(f"{indent}заголовок: {header}")
+    for key, value in sorted(payload.items()):
+        if key in ("iat", "exp", "nbf", "auth_time") and isinstance(value, (int, float)):
+            when = datetime.fromtimestamp(value, UTC)
+            say(f"{indent}{key} = {when:%Y-%m-%d %H:%M} UTC ({(when - datetime.now(UTC))} від зараз)")
+        elif isinstance(value, str) and value.count(".") == 2 and len(value) > 40:
+            say(f"{indent}{key}: вкладений JWT ->")
+            describe_jwt(value, indent + "    ")
+        elif isinstance(value, (dict, list)):
+            say(f"{indent}{key}: {type(value).__name__}, ключі {sorted(value) if isinstance(value, dict) else len(value)}")
+        else:
+            say(f"{indent}{key}: {type(value).__name__}, довжина {len(str(value))}")
+
+
+def mask(value: str) -> str:
+    return f"<{len(value)} симв., …{hashlib.sha256(value.encode()).hexdigest()[:8]}>"
+
+
+def normalize_phone(raw: str) -> str:
+    """`+380XXXXXXXXX`, як це робить робоча інтеграція (config_flow.normalize_phone)."""
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if len(digits) == 10 and digits.startswith("0"):
+        digits = "38" + digits
+    if len(digits) == 12 and digits.startswith("380"):
+        return "+" + digits
+    return raw
+
+
+def trace_set_cookies() -> aiohttp.TraceConfig:
+    """Пише в журнал кожен Set-Cookie від сайту: ім'я, атрибути, а значення — лише відбиток."""
+    trace = aiohttp.TraceConfig()
+
+    async def on_end(session, ctx, params) -> None:
+        for raw in params.response.headers.getall("Set-Cookie", []):
+            name_value, _, attrs = raw.partition(";")
+            name, _, value = name_value.partition("=")
+            line = (
+                f"   Set-Cookie [{params.method} {params.url.path}{'?' + params.url.query_string if params.url.query_string else ''}"
+                f" -> {params.response.status}]: {name.strip()}={mask(value)};{attrs}"
+            )
+            say(line)
+            with (OUT / "cookies.log").open("a") as f:
+                f.write(line + "\n")
+
+    trace.on_request_end.append(on_end)
+    return trace
 
 
 # --------------------------------------------------------------------------- login
@@ -152,6 +216,7 @@ async def login(session: aiohttp.ClientSession) -> None:
             "Cloudflare віддав перевірку на бота: без браузера не пройти. Це важливий результат."
         )
 
+    prev_fields: list[str] | None = None
     for step in range(1, MAX_STEPS + 1):
         form = find_form(html, page_url)
         if not form:
@@ -159,6 +224,20 @@ async def login(session: aiohttp.ClientSession) -> None:
             sys.exit(f"Крок {step}: форми на сторінці немає (збережено в out/). Зупиняюсь.")
 
         visible = [f for f in form["fields"] if not is_hidden(f)]
+        names = [f["name"] for f in visible]
+        # Той самий крок удруге — сайт відхилив попередню відповідь (напр. «Картки не знайдено»).
+        # Не крутимо цикл із тими самими полями: показуємо, що сказав сайт, і спиняємось.
+        if prev_fields is not None and names == prev_fields:
+            (OUT / f"login-step{step}-rejected.html").write_text(html)
+            provisional = {c.key: c.value for c in session.cookie_jar}.get(SESSION_COOKIE)
+            if provisional:
+                say("\nЩо сервер записав у службовий токен після цього кроку:")
+                describe_jwt(provisional)
+            sys.exit(
+                f"\nКрок {step}: сайт знову просить {names} і каже «{form['text']}».\n"
+                f"Відповідь на попередній крок не прийнято. Сторінку збережено в out/."
+            )
+        prev_fields = names
         say(f"\n-- Крок {step}: «{form['text']}»")
         say(f"   POST {form['action']}  enctype={form['enctype'] or 'urlencoded'}")
         say(f"   поля: {[f['name'] for f in form['fields']]}")
@@ -168,7 +247,12 @@ async def login(session: aiohttp.ClientSession) -> None:
             for f in form["fields"]
             if is_hidden(f) and f["type"] != "submit"
         ]
-        data += [(f["name"], ask(f)) for f in visible]
+        for f in visible:
+            value = ask(f)
+            if f["name"] == "phone":
+                value = normalize_phone(value)
+                say(f"   (номер надсилаю як {value})")
+            data.append((f["name"], value))
 
         resp = await submit(session, form, data)
         location = resp.headers.get("Location")
@@ -264,7 +348,7 @@ async def main() -> None:
     OUT.mkdir(exist_ok=True)
     reuse = "--reuse" in sys.argv
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(trace_configs=[trace_set_cookies()]) as session:
         if reuse:
             if not SESSION_FILE.exists():
                 sys.exit("Збереженої сесії немає: спершу запустіть без --reuse.")
@@ -283,6 +367,7 @@ async def main() -> None:
 
         summary = jwt_summary(token)
         say(f"\n`{SESSION_COOKIE}`: поля JWT {summary.get('keys')}, exp={summary.get('exp')}")
+        describe_jwt(token)
         say(f"Усі cookie сайту: {sorted(cookies)}")
 
         if not reuse:
@@ -295,36 +380,46 @@ async def main() -> None:
         await check_cookie_alone(token)
         await probe_data(session, summary.get("name") or "")
 
-    if "--watch" in sys.argv:
-        await watch(token, int(sys.argv[sys.argv.index("--watch") + 1]))
+        if "--watch" in sys.argv:
+            await watch(session, int(sys.argv[sys.argv.index("--watch") + 1]))
 
 
-async def watch(token: str, minutes: int) -> None:
-    """Опитує кабінет кожні `minutes` хвилин, доки сесія жива: скільки вона живе."""
+async def watch(session: aiohttp.ClientSession, minutes: int) -> None:
+    """Опитує кабінет кожні `minutes` хвилин, як браузер (з усіма cookie сайту), доки сесія
+    жива: скільки вона живе і чи сайт сам видає новий токен. Найсвіжіші cookie — у session.json,
+    тож `--reuse` після перерви йде з ними."""
     from datetime import datetime
 
     started = datetime.now(UTC)
     log = OUT / "watch.log"
     say(f"\n== Спостереження: кожні {minutes} хв, журнал у {log}. Ctrl+C — зупинити ==")
+
+    def current() -> dict[str, str]:
+        return {c.key: c.value for c in session.cookie_jar}
+
     while True:
-        async with (
-            aiohttp.ClientSession(cookies={SESSION_COOKIE: token}) as bare,
-            bare.get(ACCOUNT_URL, headers=HEADERS, allow_redirects=False) as resp,
-        ):
-            alive = resp.status == 200
-            fresh = resp.cookies.get(SESSION_COOKIE)
-            if fresh is not None and fresh.value and fresh.value != token:
-                token = fresh.value  # сайт видав новий токен: далі ходимо з ним
+        before = current()
+        async with session.get(ACCOUNT_URL, headers=HEADERS, allow_redirects=False) as resp:
+            await resp.read()
+            location = resp.headers.get("Location", "")
+            alive = resp.status == 200 and "login" not in location
+        after = current()
+        changed = sorted(k for k in after if after[k] != before.get(k))
+        gone = sorted(k for k in before if k not in after)
         now = datetime.now(UTC)
         line = (
             f"{now:%Y-%m-%d %H:%M} UTC  +{(now - started).total_seconds() / 3600:.1f} год  "
-            f"{resp.status} {'жива' if alive else 'НЕЖИВА'}"
-            f"{'  (новий токен)' if fresh is not None and fresh.value else ''}"
+            f"{resp.status} {location} {'жива' if alive else 'НЕЖИВА'}"
+            f"{'  нові: ' + str(changed) if changed else ''}{'  зникли: ' + str(gone) if gone else ''}"
         )
         say(line)
         with log.open("a") as f:
             f.write(line + "\n")
-        if not alive:
+        if changed and SESSION_COOKIE in changed:
+            describe_jwt(after[SESSION_COOKIE])
+        if alive:
+            SESSION_FILE.write_text(json.dumps({"saved_at": now.isoformat(), "cookies": after}))
+        else:
             return
         await asyncio.sleep(minutes * 60)
 
