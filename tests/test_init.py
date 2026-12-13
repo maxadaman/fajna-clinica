@@ -15,6 +15,7 @@ from homeassistant.helpers import entity_registry as er
 
 from custom_components.fajna_clinic.api import AuthExpired, CannotConnect
 from custom_components.fajna_clinic.const import (
+    AUTH_RECHECKS,
     CLINIC_TZ,
     CONF_PERSONS,
     CONF_PHONE,
@@ -161,7 +162,10 @@ async def test_only_the_chosen_cards_are_read_and_the_rest_removed(
 
 async def test_a_dead_session_starts_reauth(hass: HomeAssistant) -> None:
     entry = _entry(hass)
-    with _fetch(AuthExpired("login page")):
+    with (
+        patch("custom_components.fajna_clinic.coordinator.AUTH_RECHECK_DELAY", timedelta(0)),
+        _fetch(*[AuthExpired("login page")] * (1 + AUTH_RECHECKS)),
+    ):
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
